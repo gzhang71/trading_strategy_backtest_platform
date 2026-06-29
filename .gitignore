@@ -1,0 +1,24 @@
+# IDE
+.idea/
+*.xml
+*.iml
+
+# Python
+__pycache__/
+*.py[cod]
+*.pyo
+.venv/
+venv/
+env/
+*.egg-info/
+dist/
+build/
+
+# Environment
+.env
+
+# Reports
+reports/*.html
+
+# OS
+.DS_Store
