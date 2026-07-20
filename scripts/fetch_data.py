@@ -14,14 +14,14 @@ python scripts/fetch_data.py --ticker SPY --from 2023-01-01 --to 2023-12-31 --ty
 python scripts/fetch_data.py --ticker SPY --from 2023-01-01 --to 2023-06-30 --type options
 """
 import argparse
-import sys
 import os
+import sys
 
 # Allow running from repo root
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
-from database.connection import init_db
 from data.data_manager import DataManager
+from database.connection import init_db
 
 
 def main():

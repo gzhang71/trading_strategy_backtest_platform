@@ -64,11 +64,9 @@ from __future__ import annotations
 import copy
 import math
 from dataclasses import dataclass, field
-from typing import Optional
 
 import numpy as np
 import pandas as pd
-
 
 # ---------------------------------------------------------------------------
 # Result dataclass
@@ -119,11 +117,11 @@ class MetricsResult:
 
     # Benchmark (None until with_benchmark() is called)
     benchmark_label: str = ""
-    benchmark_return_pct: Optional[float] = None
-    alpha_annual_pct: Optional[float] = None
-    beta: Optional[float] = None
-    correlation: Optional[float] = None
-    information_ratio: Optional[float] = None
+    benchmark_return_pct: float | None = None
+    alpha_annual_pct: float | None = None
+    beta: float | None = None
+    correlation: float | None = None
+    information_ratio: float | None = None
 
     # Internal: keep the equity series for with_benchmark()
     _equity: pd.Series = field(default=None, repr=False, compare=False)
@@ -137,7 +135,7 @@ class MetricsResult:
         self,
         benchmark_prices: pd.Series,
         label: str = "SPY",
-    ) -> "MetricsResult":
+    ) -> MetricsResult:
         """
         Return a copy of self with benchmark-relative metrics filled in.
         benchmark_prices must be a pd.Series indexed by the same timestamp
@@ -350,7 +348,9 @@ class MetricsCalculator:
             return MetricsCalculator._empty(initial_capital)
 
         returns = eq.pct_change().dropna()
-        sell_trades = [t for t in trades if t.action == "SELL"]
+        close_trades = [
+            t for t in trades if getattr(t, "realized_quantity", 0) > 0
+        ]
 
         # ── Returns ────────────────────────────────────────────────────
         total_return_pct = (eq.iloc[-1] / initial_capital - 1) * 100
@@ -359,8 +359,11 @@ class MetricsCalculator:
         annual_return_pct = (
             (eq.iloc[-1] / initial_capital) ** (1 / max(years, 1 / 252)) - 1
         ) * 100
-        total_pnl = sum(t.pnl for t in sell_trades)
-        total_revenue = sum(t.quantity * t.fill_price for t in sell_trades)
+        total_pnl = sum(t.pnl for t in close_trades)
+        total_revenue = sum(
+            t.realized_quantity * t.fill_price * getattr(t, "contract_multiplier", 1)
+            for t in close_trades
+        )
 
         # ── Risk ───────────────────────────────────────────────────────
         vol_annual_pct = returns.std() * math.sqrt(bars_per_year) * 100
@@ -397,9 +400,9 @@ class MetricsCalculator:
         )
 
         # ── Trade stats ────────────────────────────────────────────────
-        n_trades = len(sell_trades)
-        wins = [t for t in sell_trades if t.pnl > 0]
-        losses = [t for t in sell_trades if t.pnl <= 0]
+        n_trades = len(close_trades)
+        wins = [t for t in close_trades if t.pnl > 0]
+        losses = [t for t in close_trades if t.pnl <= 0]
         n_wins = len(wins)
         n_losses = len(losses)
         win_rate = n_wins / n_trades * 100 if n_trades > 0 else 0.0
@@ -413,7 +416,7 @@ class MetricsCalculator:
         largest_win = max((t.pnl for t in wins), default=0.0)
         largest_loss = min((t.pnl for t in losses), default=0.0)
 
-        outcomes = [t.pnl > 0 for t in sell_trades]
+        outcomes = [t.pnl > 0 for t in close_trades]
         max_c_wins = MetricsCalculator._max_streak(outcomes, True)
         max_c_losses = MetricsCalculator._max_streak(outcomes, False)
 

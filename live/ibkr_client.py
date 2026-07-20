@@ -20,12 +20,25 @@ Requirements
 from __future__ import annotations
 
 import logging
+import time
+from dataclasses import dataclass
 from datetime import datetime
-from typing import Optional
+from typing import Any
+from zoneinfo import ZoneInfo
 
 import pandas as pd
 
 logger = logging.getLogger(__name__)
+
+
+@dataclass(frozen=True)
+class BrokerPosition:
+    ticker: str
+    quantity: float
+    avg_cost: float
+    asset_type: str
+    contract_multiplier: float = 1.0
+    contract: object = None
 
 
 class IBKRClient:
@@ -50,8 +63,9 @@ class IBKRClient:
         self.port = port
         self.client_id = client_id
         self.timeout = timeout
-        self._ib = None          # ib_insync.IB, created lazily on connect()
+        self._ib: Any = None     # ib_insync.IB, created lazily on connect()
         self._contracts: dict[str, object] = {}   # cache: symbol → Contract
+        self._contract_details: dict[int, Any] = {}
 
     # ------------------------------------------------------------------
     # Connection
@@ -129,11 +143,27 @@ class IBKRClient:
                 return float(item.value)
         raise RuntimeError("Could not retrieve NetLiquidation from account summary")
 
-    def get_positions(self) -> dict[str, float]:
-        """Return {symbol: net_quantity} for all open positions."""
+    def get_positions(self) -> dict[str, BrokerPosition]:
+        """Return broker-neutral position objects keyed by tradable identifier."""
         result = {}
         for pos in self._ib.positions():
-            result[pos.contract.symbol] = pos.position
+            contract = pos.contract
+            is_option = getattr(contract, "secType", "") == "OPT"
+            key = (
+                self._option_polygon_ticker(contract)
+                if is_option
+                else contract.symbol
+            )
+            result[key] = BrokerPosition(
+                ticker=key,
+                quantity=float(pos.position),
+                avg_cost=float(pos.avgCost),
+                asset_type="OPTION" if is_option else "STOCK",
+                contract_multiplier=float(
+                    getattr(contract, "multiplier", 1) or 1
+                ),
+                contract=contract,
+            )
         return result
 
     # ------------------------------------------------------------------
@@ -169,6 +199,55 @@ class IBKRClient:
         )
         return trade
 
+    def wait_for_order(self, trade, timeout: float = 15.0) -> str:
+        """Wait for a terminal IBKR order state and return its status."""
+        deadline = time.monotonic() + timeout
+        terminal = {"Filled", "Cancelled", "ApiCancelled", "Inactive"}
+        while time.monotonic() < deadline:
+            status = str(trade.orderStatus.status)
+            if status in terminal:
+                return status
+            self._ib.sleep(0.1)
+        return str(trade.orderStatus.status or "TimedOut")
+
+    def is_market_open(self, contract, at: datetime | None = None) -> bool:
+        """Check IBKR's liquid-hours schedule for the contract."""
+        contract_id = int(getattr(contract, "conId", 0))
+        details = self._contract_details.get(contract_id)
+        if details is None:
+            matches = self._ib.reqContractDetails(contract)
+            if not matches:
+                return False
+            details = matches[0]
+            self._contract_details[contract_id] = details
+        try:
+            timezone = ZoneInfo(details.timeZoneId)
+        except (KeyError, ValueError):
+            timezone = ZoneInfo("America/New_York")
+        current = at or datetime.now(timezone)
+        if current.tzinfo is None:
+            current = current.replace(tzinfo=timezone)
+        else:
+            current = current.astimezone(timezone)
+        date_key = current.strftime("%Y%m%d")
+        for session in str(details.liquidHours).split(";"):
+            if not session.startswith(f"{date_key}:"):
+                continue
+            hours = session.split(":", 1)[1]
+            if hours == "CLOSED":
+                return False
+            for window in hours.split(","):
+                start_text, end_text = window.split("-")
+                start = datetime.strptime(
+                    date_key + start_text, "%Y%m%d%H%M"
+                ).replace(tzinfo=timezone)
+                end = datetime.strptime(
+                    date_key + end_text[-4:], "%Y%m%d%H%M"
+                ).replace(tzinfo=timezone)
+                if start <= current <= end:
+                    return True
+        return False
+
     # ------------------------------------------------------------------
     # Risk-stop helpers
     # ------------------------------------------------------------------
@@ -181,26 +260,34 @@ class IBKRClient:
         self._ib.sleep(0.5)   # give TWS time to process cancellations
         logger.info("Cancelled %d open order(s)", len(open_trades))
 
-    def flatten_all_positions(self) -> None:
+    def flatten_all_positions(self, timeout: float = 30.0) -> bool:
         """
         Market-sell every long position, market-buy back every short.
         Used on a risk-stop to ensure flat book before disconnecting.
         """
         positions = self._ib.positions()
+        trades = []
         for pos in positions:
             if pos.position == 0:
                 continue
             action = "SELL" if pos.position > 0 else "BUY"
             qty = abs(int(pos.position))
             try:
-                self.place_market_order(pos.contract, action, qty)
+                trades.append(
+                    self.place_market_order(pos.contract, action, qty)
+                )
                 logger.info(
                     "Flatten: %s %d %s", action, qty, pos.contract.symbol
                 )
             except Exception as exc:
                 logger.error("Failed to flatten %s: %s", pos.contract.symbol, exc)
-        # Wait for fills (best-effort; a real system would monitor order status)
-        self._ib.sleep(2)
+        deadline = time.monotonic() + timeout
+        while time.monotonic() < deadline:
+            if not any(p.position for p in self._ib.positions()):
+                return True
+            self._ib.sleep(0.25)
+        logger.error("Position flatten timed out; positions remain open")
+        return False
 
     # ------------------------------------------------------------------
     # Historical / live bar data
@@ -255,3 +342,10 @@ class IBKRClient:
                 for b in bars
             ]
         ).set_index("timestamp")
+
+    @staticmethod
+    def _option_polygon_ticker(contract) -> str:
+        expiry = str(contract.lastTradeDateOrContractMonth)[:8]
+        right = str(contract.right)[0].upper()
+        strike = f"{int(round(float(contract.strike) * 1000)):08d}"
+        return f"O:{contract.symbol}{expiry[2:]}{right}{strike}"

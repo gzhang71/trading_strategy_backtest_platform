@@ -20,7 +20,6 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 from datetime import datetime
-from typing import Optional
 
 
 @dataclass(frozen=True)
@@ -49,9 +48,9 @@ class RiskMonitor:
         self.max_loss_dollars = max_loss_dollars
         self.max_loss_pct = max_loss_pct
 
-        self._start_equity: Optional[float] = None
-        self._start_time: Optional[datetime] = None
-        self._stop_result: Optional[StopResult] = None
+        self._start_equity: float | None = None
+        self._start_time: datetime | None = None
+        self._stop_result: StopResult | None = None
 
     # ------------------------------------------------------------------
     # Setup
@@ -97,7 +96,7 @@ class RiskMonitor:
         return self._stop_result is not None and self._stop_result.triggered
 
     @property
-    def start_equity(self) -> Optional[float]:
+    def start_equity(self) -> float | None:
         return self._start_equity
 
     def status_line(self, current_equity: float) -> str:

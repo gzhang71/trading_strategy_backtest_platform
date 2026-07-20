@@ -13,13 +13,9 @@ from __future__ import annotations
 
 import os
 from datetime import datetime
-from typing import Any
 
-import numpy as np
 import pandas as pd
 import plotly.graph_objects as go
-from plotly.subplots import make_subplots
-
 
 # ---------------------------------------------------------------------------
 # Public entry point
@@ -31,7 +27,7 @@ def generate_report(
     ticker: str,
     output_path: str,
     extra_overlays: dict[str, pd.DataFrame] = None,
-    benchmark_prices: "pd.Series | None" = None,
+    benchmark_prices: pd.Series | None = None,
     benchmark_label: str = "SPY",
 ) -> str:
     """
@@ -176,7 +172,7 @@ def _equity_chart(
     equity_curve: pd.DataFrame,
     price_data: pd.DataFrame,
     initial_capital: float,
-    benchmark_prices: "pd.Series | None" = None,
+    benchmark_prices: pd.Series | None = None,
     benchmark_label: str = "SPY",
 ) -> go.Figure:
     fig = go.Figure()
@@ -236,7 +232,7 @@ def _equity_chart(
 
 def _drawdown_chart(
     equity_curve: pd.DataFrame,
-    benchmark_prices: "pd.Series | None" = None,
+    benchmark_prices: pd.Series | None = None,
     benchmark_label: str = "SPY",
 ) -> go.Figure:
     eq = equity_curve["equity"]
@@ -282,7 +278,7 @@ def _drawdown_chart(
     return fig
 
 
-def _benchmark_return(benchmark_prices: "pd.Series | None") -> "float | None":
+def _benchmark_return(benchmark_prices: pd.Series | None) -> float | None:
     if benchmark_prices is None or benchmark_prices.empty:
         return None
     clean = benchmark_prices.dropna()
@@ -352,7 +348,7 @@ def _fig_to_div(fig: go.Figure) -> str:
 def _metrics_dashboard(
     metrics: dict,
     metrics_result=None,   # MetricsResult | None
-    benchmark_label: "str | None" = None,
+    benchmark_label: str | None = None,
 ) -> str:
     """
     Render the full metrics dashboard.
@@ -429,7 +425,7 @@ def _build_html(
     fig_monthly: go.Figure,
     trades: list,
     metrics_result=None,         # MetricsResult | None
-    benchmark_label: "str | None" = None,
+    benchmark_label: str | None = None,
 ) -> str:
     import plotly
 

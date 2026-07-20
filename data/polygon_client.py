@@ -1,5 +1,7 @@
 import time
+
 import requests
+
 from config.settings import POLYGON_API_KEY
 
 BASE_URL = "https://api.polygon.io"
@@ -19,16 +21,17 @@ class PolygonClient:
 
     def _paginate(self, endpoint: str, params: dict = None) -> list[dict]:
         results = []
-        url = f"{BASE_URL}{endpoint}"
+        url: str | None = f"{BASE_URL}{endpoint}"
+        query: dict | None = params
         while url:
-            resp = self.session.get(url, params=params or {}, timeout=30)
+            resp = self.session.get(url, params=query or {}, timeout=30)
             resp.raise_for_status()
             data = resp.json()
             results.extend(data.get("results", []))
             next_url = data.get("next_url")
             if next_url:
                 url = next_url
-                params = None  # params already encoded in next_url
+                query = None  # params already encoded in next_url
             else:
                 url = None
             time.sleep(0.12)

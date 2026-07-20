@@ -49,13 +49,15 @@ import argparse
 import logging
 import os
 import sys
-from datetime import date, datetime
+from datetime import date
+
+import pandas as pd
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
 from live.ibkr_client import IBKRClient
-from live.risk_monitor import RiskMonitor
 from live.live_runner import LiveRunner
+from live.risk_monitor import RiskMonitor
 
 
 def _build_strategy(args, dm):
@@ -73,15 +75,20 @@ def _build_strategy(args, dm):
         )
 
     if args.strategy == "gamma_scalping":
+
         from strategies.gamma_scalping import GammaScalpingStrategy
-        import pandas as pd
 
         # Load ATM options from DB for the strategy's start date
         ref_date = date.today()
-        call_df, put_df = dm.get_atm_options(
+        option_pairs = dm.get_atm_option_pairs(
             underlying=args.ticker,
             ref_date=ref_date,
             target_dte=args.target_dte,
+        )
+        call_df, put_df = (
+            option_pairs[0]
+            if option_pairs
+            else (pd.DataFrame(), pd.DataFrame())
         )
         if call_df.empty or put_df.empty:
             logging.warning(
@@ -100,7 +107,9 @@ def _build_strategy(args, dm):
                 "contracts": args.contracts,
                 "call_df": call_df,
                 "put_df": put_df,
+                "option_pairs": option_pairs,
                 "default_iv": args.default_iv,
+                "roll_dte": args.roll_dte,
             }
         )
 
@@ -181,6 +190,7 @@ def main():
     parser.add_argument("--target-dte", type=int, default=30)
     parser.add_argument("--hedge-threshold", type=float, default=0.05)
     parser.add_argument("--contracts", type=int, default=1)
+    parser.add_argument("--roll-dte", type=int, default=3)
     parser.add_argument("--default-iv", type=float, default=0.20)
 
     # ── Misc ────────────────────────────────────────────────────────────
@@ -226,8 +236,8 @@ def main():
             sys.exit(0)
 
     # ── Initialise DB + DataManager (needed for gamma scalping) ─────────
-    from database.connection import init_db
     from data.data_manager import DataManager
+    from database.connection import init_db
     init_db()
     dm = DataManager()
 

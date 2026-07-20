@@ -1,155 +1,113 @@
-"""
-Gamma Scalping strategy — long ATM straddle + continuous delta hedging.
-
-How it works
-------------
-1. At the start, we buy one ATM straddle (call + put with the same strike
-   and expiry nearest to `target_dte` days out).  The premium is deducted
-   from portfolio cash via Portfolio.adjust_cash().
-
-2. On every bar we:
-   a. Look up the current call + put closing prices (and greeks) from the
-      pre-fetched options DataFrames.
-   b. Compute the net portfolio delta:
-          net_delta = call_delta + put_delta
-                    + stock_hedge_shares / (contracts * 100)
-   c. If |net_delta| > hedge_threshold, trade the underlying stock to bring
-      delta back to zero.
-   d. If the current contract is within 3 days of expiry, roll to the next
-      available contract.
-
-3. get_supplemental_equity() returns the live mark-to-market P&L of the
-   option position so the engine can add it to the equity curve.
-
-Black-Scholes fallback
-----------------------
-When real greeks are absent from the stored option prices, the strategy
-falls back to B-S formulas using the stored implied_volatility.
-"""
+"""Long-straddle gamma scalping with first-class option accounting."""
 from __future__ import annotations
 
 import math
-from datetime import datetime, date, timedelta
-from typing import Optional
+from datetime import date, datetime
 
-import numpy as np
 import pandas as pd
 from scipy.stats import norm
 
 from backtest.strategy import BaseStrategy, Signal
-from data.data_manager import DataManager
 
 
-# ---------------------------------------------------------------------------
-# Black-Scholes helpers
-# ---------------------------------------------------------------------------
-
-def _bs_price(S: float, K: float, T: float, r: float, sigma: float, opt: str) -> float:
+def _bs_price(
+    S: float, K: float, T: float, r: float, sigma: float, opt: str
+) -> float:
     if T <= 0 or sigma <= 0:
-        intrinsic = max(S - K, 0) if opt == "call" else max(K - S, 0)
-        return intrinsic
-    d1 = (math.log(S / K) + (r + 0.5 * sigma ** 2) * T) / (sigma * math.sqrt(T))
+        return max(S - K, 0) if opt == "call" else max(K - S, 0)
+    d1 = (math.log(S / K) + (r + 0.5 * sigma**2) * T) / (
+        sigma * math.sqrt(T)
+    )
     d2 = d1 - sigma * math.sqrt(T)
     if opt == "call":
         return S * norm.cdf(d1) - K * math.exp(-r * T) * norm.cdf(d2)
     return K * math.exp(-r * T) * norm.cdf(-d2) - S * norm.cdf(-d1)
 
 
-def _bs_greeks(S: float, K: float, T: float, r: float, sigma: float, opt: str) -> dict:
+def _bs_greeks(
+    S: float, K: float, T: float, r: float, sigma: float, opt: str
+) -> dict:
     if T <= 0 or sigma <= 0:
-        return {"delta": (1.0 if opt == "call" else -1.0) if S > K else 0.0,
-                "gamma": 0.0, "theta": 0.0, "vega": 0.0}
-    d1 = (math.log(S / K) + (r + 0.5 * sigma ** 2) * T) / (sigma * math.sqrt(T))
+        if opt == "call":
+            delta = 1.0 if S > K else 0.0
+        else:
+            delta = -1.0 if S < K else 0.0
+        return {"delta": delta, "gamma": 0.0, "theta": 0.0, "vega": 0.0}
+    d1 = (math.log(S / K) + (r + 0.5 * sigma**2) * T) / (
+        sigma * math.sqrt(T)
+    )
     d2 = d1 - sigma * math.sqrt(T)
     gamma = norm.pdf(d1) / (S * sigma * math.sqrt(T))
     theta_day = (
         -(S * norm.pdf(d1) * sigma) / (2 * math.sqrt(T))
-        - r * K * math.exp(-r * T) * (norm.cdf(d2) if opt == "call" else norm.cdf(-d2))
+        - r
+        * K
+        * math.exp(-r * T)
+        * (norm.cdf(d2) if opt == "call" else norm.cdf(-d2))
     ) / 365
     vega = S * norm.pdf(d1) * math.sqrt(T) / 100
-    if opt == "call":
-        delta = norm.cdf(d1)
-    else:
-        delta = norm.cdf(d1) - 1
+    delta = norm.cdf(d1) if opt == "call" else norm.cdf(d1) - 1
     return {"delta": delta, "gamma": gamma, "theta": theta_day, "vega": vega}
 
 
-# ---------------------------------------------------------------------------
-# Strategy
-# ---------------------------------------------------------------------------
-
 class GammaScalpingStrategy(BaseStrategy):
-    """
-    Parameters
-    ----------
-    ticker          : underlying symbol (e.g. 'SPY')
-    target_dte      : target days-to-expiry for the straddle (default 30)
-    hedge_threshold : rehedge when |net_delta| exceeds this fraction of 1 contract's
-                      notional delta (default 0.05 = 5 deltas per 100-share contract)
-    contracts       : number of straddle contracts (default 1)
-    risk_free_rate  : annualised risk-free rate used in B-S fallback (default 0.05)
-    default_iv      : assumed IV when neither DB nor B-S IV is available (default 0.20)
-    call_df         : pre-loaded call price DataFrame (index=timestamp)
-    put_df          : pre-loaded put price DataFrame (index=timestamp)
-    """
+    """Buy paired ATM options, delta hedge, and roll before expiry."""
 
     def __init__(self, params: dict = None):
         super().__init__(params)
-        self.ticker: str = self.params.get("ticker", "SPY")
-        self.target_dte: int = self.params.get("target_dte", 30)
-        self.hedge_threshold: float = self.params.get("hedge_threshold", 0.05)
-        self.contracts: int = self.params.get("contracts", 1)
-        self.risk_free_rate: float = self.params.get("risk_free_rate", 0.05)
-        self.default_iv: float = self.params.get("default_iv", 0.20)
-
-        # Pre-loaded option price DataFrames (set by the demo script)
-        self._call_df: pd.DataFrame = self.params.get("call_df", pd.DataFrame())
-        self._put_df: pd.DataFrame = self.params.get("put_df", pd.DataFrame())
-
-        # Internal state
-        self._call_strike: float = 0.0
-        self._put_strike: float = 0.0
-        self._call_expiry: Optional[date] = None
-        self._put_expiry: Optional[date] = None
-        self._initial_premium: float = 0.0
-        self._current_option_value: float = 0.0
-        self._stock_hedge_shares: int = 0  # net shares held for hedging
-        self._portfolio_ref: Optional[object] = None  # set by engine if needed
-
-        # For reporting
+        self.ticker = self.params.get("ticker", "SPY")
+        self.target_dte = int(self.params.get("target_dte", 30))
+        self.roll_dte = int(self.params.get("roll_dte", 3))
+        self.hedge_threshold = float(
+            self.params.get("hedge_threshold", 0.05)
+        )
+        self.contracts = int(self.params.get("contracts", 1))
+        self.risk_free_rate = float(
+            self.params.get("risk_free_rate", 0.05)
+        )
+        self.default_iv = float(self.params.get("default_iv", 0.20))
+        self._pairs = self._normalise_pairs()
+        self._pair_index = 0
+        self._entry_queued = False
+        self._completed = False
+        self._option_frames: dict[str, pd.DataFrame] = {}
+        self._initial_option_cost = 0.0
+        self._current_option_value = 0.0
+        self._end_timestamp: pd.Timestamp | None = None
         self.delta_history: list[dict] = []
         self.option_pnl_history: list[dict] = []
+        self._index_frames()
 
-    # ------------------------------------------------------------------
-    # Lifecycle
-    # ------------------------------------------------------------------
+    def _normalise_pairs(self) -> list[tuple[pd.DataFrame, pd.DataFrame]]:
+        supplied = self.params.get("option_pairs")
+        if supplied:
+            return list(supplied)
+        call_df = self.params.get("call_df", pd.DataFrame())
+        put_df = self.params.get("put_df", pd.DataFrame())
+        if not call_df.empty and not put_df.empty:
+            return [(call_df, put_df)]
+        return []
+
+    def _index_frames(self) -> None:
+        self._option_frames = {}
+        for call_df, put_df in self._pairs:
+            for frame in (call_df, put_df):
+                if not frame.empty:
+                    self._option_frames[str(frame["option_ticker"].iloc[0])] = frame
 
     def on_start(self, data: pd.DataFrame, portfolio_value: float) -> None:
-        if self._call_df.empty or self._put_df.empty:
-            raise RuntimeError(
-                "GammaScalpingStrategy requires call_df and put_df in params. "
-                "Run fetch_and_store_option_prices() first and pass the result "
-                "DataFrames via params['call_df'] and params['put_df']."
-            )
-
-        # Derive strike / expiry from the DataFrames
-        self._call_strike = float(self._call_df["strike"].iloc[0])
-        self._put_strike = float(self._put_df["strike"].iloc[0])
-        self._call_expiry = self._call_df["expiration"].iloc[0]
-        self._put_expiry = self._put_df["expiration"].iloc[0]
-
-        # Record initial cost (first available close price)
-        first_call = self._first_valid_close(self._call_df)
-        first_put = self._first_valid_close(self._put_df)
-        self._initial_premium = (first_call + first_put) * self.contracts * 100
-        self._current_option_value = self._initial_premium
-
-        print(
-            f"[GammaScalping] Straddle opened: "
-            f"Call K={self._call_strike} exp={self._call_expiry}, "
-            f"Put K={self._put_strike} exp={self._put_expiry}, "
-            f"Premium paid=${self._initial_premium:,.2f}"
-        )
+        if not self._pairs:
+            self._pairs = [self._build_synthetic_pair(data)]
+            self._index_frames()
+        self._validate_pairs()
+        self._pair_index = 0
+        self._entry_queued = False
+        self._completed = False
+        self._initial_option_cost = 0.0
+        self._current_option_value = 0.0
+        self._end_timestamp = pd.Timestamp(data.index[-1])
+        self.delta_history = []
+        self.option_pnl_history = []
 
     def on_bar(
         self,
@@ -159,136 +117,306 @@ class GammaScalpingStrategy(BaseStrategy):
         portfolio_value: float,
         positions: dict,
     ) -> list[Signal]:
-        S = current_bar["close"]
+        if self._completed:
+            return []
+        timestamp = pd.Timestamp(timestamp)
+        spot = float(current_bar["close"])
         signals: list[Signal] = []
+        call_df, put_df = self._pairs[self._pair_index]
+        call_ticker = str(call_df["option_ticker"].iloc[0])
+        put_ticker = str(put_df["option_ticker"].iloc[0])
 
-        # Deduct option premium from cash on the very first bar
-        if len(historical_data) == 1 and self._initial_premium > 0:
-            # We signal this via metadata; the engine calls portfolio.adjust_cash
-            signals.append(
-                Signal(
-                    timestamp=timestamp,
-                    ticker=self.ticker,
-                    action="HOLD",
-                    quantity=0,
-                    metadata={"adjust_cash": -self._initial_premium},
+        call_qty = self._position_qty(positions, call_ticker)
+        put_qty = self._position_qty(positions, put_ticker)
+        if not self._entry_queued and call_qty == 0 and put_qty == 0:
+            signals.extend(self._open_pair(timestamp, call_ticker, put_ticker))
+            self._entry_queued = True
+            call_price = self._option_row(call_df, timestamp, spot, "call")[0]
+            put_price = self._option_row(put_df, timestamp, spot, "put")[0]
+            self._initial_option_cost += (
+                call_price + put_price
+            ) * self.contracts * 100
+            return signals
+
+        # Wait for the engine/broker to confirm the queued entry through positions.
+        if call_qty <= 0 or put_qty <= 0:
+            return signals
+
+        expiry = self._expiry(call_df)
+        dte = (expiry - timestamp.date()).days
+        if dte <= self.roll_dte:
+            signals.extend(
+                self._close_pair(
+                    timestamp, call_ticker, call_qty, put_ticker, put_qty
                 )
             )
+            if self._pair_index + 1 < len(self._pairs):
+                self._pair_index += 1
+                next_call, next_put = self._pairs[self._pair_index]
+                next_call_ticker = str(next_call["option_ticker"].iloc[0])
+                next_put_ticker = str(next_put["option_ticker"].iloc[0])
+                signals.extend(
+                    self._open_pair(
+                        timestamp, next_call_ticker, next_put_ticker
+                    )
+                )
+                cp = self._option_row(next_call, timestamp, spot, "call")[0]
+                pp = self._option_row(next_put, timestamp, spot, "put")[0]
+                self._initial_option_cost += (cp + pp) * self.contracts * 100
+            else:
+                self._completed = True
+            return signals
 
-        # Retrieve option greeks for this bar
         call_price, call_delta, call_gamma = self._option_row(
-            self._call_df, timestamp, S, self._call_strike, self._call_expiry, "call"
+            call_df, timestamp, spot, "call"
         )
         put_price, put_delta, put_gamma = self._option_row(
-            self._put_df, timestamp, S, self._put_strike, self._put_expiry, "put"
+            put_df, timestamp, spot, "put"
         )
+        self._current_option_value = (
+            call_price * call_qty + put_price * put_qty
+        ) * 100
 
-        self._current_option_value = (call_price + put_price) * self.contracts * 100
-
-        # Net portfolio delta (normalised to fraction of one full lot)
-        option_delta = (call_delta + put_delta) * self.contracts
-        hedge_delta = self._stock_hedge_shares / 100  # +1 per 100 shares long
-        net_delta = option_delta + hedge_delta
+        stock_shares = self._position_qty(positions, self.ticker)
+        option_delta_shares = (
+            call_delta * call_qty + put_delta * put_qty
+        ) * 100
+        net_delta_shares = option_delta_shares + stock_shares
+        threshold_shares = self.hedge_threshold * 100 * max(
+            call_qty, put_qty, 1
+        )
 
         self.delta_history.append(
             {
                 "timestamp": timestamp,
-                "net_delta": net_delta,
-                "option_delta": option_delta,
-                "hedge_shares": self._stock_hedge_shares,
+                "net_delta": net_delta_shares / 100,
+                "option_delta": option_delta_shares / 100,
+                "hedge_shares": stock_shares,
+                "gamma": (call_gamma * call_qty + put_gamma * put_qty) * 100,
             }
         )
         self.option_pnl_history.append(
             {
                 "timestamp": timestamp,
                 "option_value": self._current_option_value,
-                "option_pnl": self._current_option_value - self._initial_premium,
+                "option_pnl": self._current_option_value
+                - self._initial_option_cost,
             }
         )
 
-        # Delta hedge: trade underlying to drive net_delta toward 0
-        if abs(net_delta) > self.hedge_threshold:
-            # shares to trade: net_delta * 100 per contract (negative = buy)
-            shares_to_trade = -int(round(net_delta * 100))
-            if shares_to_trade > 0:
-                signals.append(
-                    Signal(
-                        timestamp=timestamp,
-                        ticker=self.ticker,
-                        action="BUY",
-                        quantity=shares_to_trade,
-                        metadata={"reason": "delta_hedge", "net_delta_before": net_delta},
-                    )
-                )
-                self._stock_hedge_shares += shares_to_trade
-            elif shares_to_trade < 0:
-                qty = abs(shares_to_trade)
-                signals.append(
-                    Signal(
-                        timestamp=timestamp,
-                        ticker=self.ticker,
-                        action="SELL",
-                        quantity=qty,
-                        metadata={"reason": "delta_hedge", "net_delta_before": net_delta},
-                    )
-                )
-                self._stock_hedge_shares -= qty
+        if timestamp == self._end_timestamp:
+            return signals
 
+        if abs(net_delta_shares) > threshold_shares:
+            shares = -int(round(net_delta_shares))
+            if shares:
+                signals.append(
+                    Signal(
+                        timestamp=timestamp,
+                        ticker=self.ticker,
+                        action="BUY" if shares > 0 else "SELL",
+                        quantity=abs(shares),
+                        metadata={
+                            "reason": "delta_hedge",
+                            "net_delta_before": net_delta_shares / 100,
+                        },
+                    )
+                )
         return signals
 
+    def _open_pair(
+        self, timestamp: datetime, call_ticker: str, put_ticker: str
+    ) -> list[Signal]:
+        return [
+            Signal(
+                timestamp,
+                call_ticker,
+                "BUY",
+                self.contracts,
+                asset_type="OPTION",
+                contract_multiplier=100,
+                metadata={"option_ticker": call_ticker, "reason": "open_straddle"},
+            ),
+            Signal(
+                timestamp,
+                put_ticker,
+                "BUY",
+                self.contracts,
+                asset_type="OPTION",
+                contract_multiplier=100,
+                metadata={"option_ticker": put_ticker, "reason": "open_straddle"},
+            ),
+        ]
+
+    @staticmethod
+    def _close_pair(
+        timestamp: datetime,
+        call_ticker: str,
+        call_qty: float,
+        put_ticker: str,
+        put_qty: float,
+    ) -> list[Signal]:
+        return [
+            Signal(
+                timestamp,
+                call_ticker,
+                "SELL",
+                call_qty,
+                asset_type="OPTION",
+                contract_multiplier=100,
+                metadata={"option_ticker": call_ticker, "reason": "roll_or_expiry"},
+            ),
+            Signal(
+                timestamp,
+                put_ticker,
+                "SELL",
+                put_qty,
+                asset_type="OPTION",
+                contract_multiplier=100,
+                metadata={"option_ticker": put_ticker, "reason": "roll_or_expiry"},
+            ),
+        ]
+
+    def get_asset_prices(
+        self, bar: pd.Series, timestamp: datetime
+    ) -> dict[str, float]:
+        spot = float(bar["close"])
+        marks = {}
+        for ticker, frame in self._option_frames.items():
+            opt_type = str(frame["option_type"].iloc[0]).lower()
+            marks[ticker] = self._option_row(
+                frame, pd.Timestamp(timestamp), spot, opt_type
+            )[0]
+        return marks
+
+    def get_signal_fill_price(
+        self,
+        signal: Signal,
+        timestamp: datetime,
+        bar: pd.Series,
+        price_field: str,
+    ) -> float | None:
+        frame = self._option_frames.get(signal.ticker)
+        if frame is None:
+            return None
+        opt_type = str(frame["option_type"].iloc[0]).lower()
+        return self._option_row(
+            frame, pd.Timestamp(timestamp), float(bar["close"]), opt_type
+        )[0]
+
+    def get_supplemental_equity(
+        self, bar: pd.Series, timestamp: datetime
+    ) -> float:
+        return 0.0
+
     def on_end(self, portfolio_value: float, positions: dict) -> None:
-        print(
-            f"[GammaScalping] Final option value: ${self._current_option_value:,.2f}  "
-            f"Option P&L: ${self._current_option_value - self._initial_premium:,.2f}"
-        )
-
-    def get_supplemental_equity(self, bar: pd.Series, timestamp: datetime) -> float:
-        return self._current_option_value - self._initial_premium
-
-    # ------------------------------------------------------------------
-    # Helpers
-    # ------------------------------------------------------------------
-
-    def _first_valid_close(self, df: pd.DataFrame) -> float:
-        col = df["close"].dropna()
-        return float(col.iloc[0]) if not col.empty else 0.0
+        return None
 
     def _option_row(
         self,
         df: pd.DataFrame,
         timestamp: datetime,
-        S: float,
-        K: float,
-        expiry: date,
+        spot: float,
         opt_type: str,
     ) -> tuple[float, float, float]:
-        """Return (price, delta, gamma) for the given timestamp, with B-S fallback."""
+        strike = float(df["strike"].iloc[0])
+        expiry = self._expiry(df)
+        available = df[df.index <= timestamp]
+        row = available.iloc[-1] if not available.empty else None
+        iv = self.default_iv
         price = delta = gamma = None
-
-        if not df.empty:
-            # Forward-fill: use latest available row up to timestamp
-            avail = df[df.index <= timestamp]
-            if not avail.empty:
-                row = avail.iloc[-1]
-                price = row.get("close") if pd.notna(row.get("close")) else None
-                delta = row.get("delta") if pd.notna(row.get("delta")) else None
-                gamma = row.get("gamma") if pd.notna(row.get("gamma")) else None
-                iv = row.get("iv") if pd.notna(row.get("iv")) else self.default_iv
-            else:
-                iv = self.default_iv
-        else:
-            iv = self.default_iv
-
-        # B-S fallback for missing values
-        T = max((expiry - timestamp.date()).days, 0) / 365.0
+        if row is not None:
+            if pd.notna(row.get("iv")):
+                iv = float(row["iv"])
+            if pd.notna(row.get("close")):
+                price = float(row["close"])
+            if pd.notna(row.get("delta")):
+                delta = float(row["delta"])
+            if pd.notna(row.get("gamma")):
+                gamma = float(row["gamma"])
+        T = max((expiry - pd.Timestamp(timestamp).date()).days, 0) / 365
         if price is None:
-            price = _bs_price(S, K, T, self.risk_free_rate, iv, opt_type)
+            price = _bs_price(
+                spot, strike, T, self.risk_free_rate, iv, opt_type
+            )
         if delta is None or gamma is None:
-            greeks = _bs_greeks(S, K, T, self.risk_free_rate, iv, opt_type)
+            greeks = _bs_greeks(
+                spot, strike, T, self.risk_free_rate, iv, opt_type
+            )
             delta = greeks["delta"] if delta is None else delta
             gamma = greeks["gamma"] if gamma is None else gamma
-
         return float(price), float(delta), float(gamma)
+
+    def _build_synthetic_pair(
+        self, data: pd.DataFrame
+    ) -> tuple[pd.DataFrame, pd.DataFrame]:
+        start = pd.Timestamp(data.index[0])
+        expiry = start.date() + pd.Timedelta(days=self.target_dte)
+        strike = round(float(data["close"].iloc[0]))
+        suffix = pd.Timestamp(expiry).strftime("%y%m%d")
+        strike_code = f"{int(strike * 1000):08d}"
+        frames = []
+        for opt_type, right in (("call", "C"), ("put", "P")):
+            ticker = f"O:{self.ticker}{suffix}{right}{strike_code}"
+            rows = []
+            for ts, stock_bar in data.iterrows():
+                T = max((expiry - pd.Timestamp(ts).date()).days, 0) / 365
+                spot = float(stock_bar["close"])
+                greeks = _bs_greeks(
+                    spot, strike, T, self.risk_free_rate, self.default_iv, opt_type
+                )
+                rows.append(
+                    {
+                        "timestamp": pd.Timestamp(ts),
+                        "option_ticker": ticker,
+                        "strike": strike,
+                        "expiration": expiry,
+                        "option_type": opt_type,
+                        "close": _bs_price(
+                            spot,
+                            strike,
+                            T,
+                            self.risk_free_rate,
+                            self.default_iv,
+                            opt_type,
+                        ),
+                        "iv": self.default_iv,
+                        **greeks,
+                    }
+                )
+            frames.append(pd.DataFrame(rows).set_index("timestamp"))
+        return frames[0], frames[1]
+
+    def _validate_pairs(self) -> None:
+        valid = []
+        for call_df, put_df in self._pairs:
+            if call_df.empty or put_df.empty:
+                continue
+            same_strike = float(call_df["strike"].iloc[0]) == float(
+                put_df["strike"].iloc[0]
+            )
+            same_expiry = self._expiry(call_df) == self._expiry(put_df)
+            if not same_strike or not same_expiry:
+                raise ValueError(
+                    "A straddle requires call and put with the same strike and expiry"
+                )
+            valid.append((call_df.sort_index(), put_df.sort_index()))
+        if not valid:
+            raise ValueError("No valid option pairs available")
+        self._pairs = sorted(valid, key=lambda pair: self._expiry(pair[0]))
+        self._index_frames()
+
+    @staticmethod
+    def _expiry(df: pd.DataFrame) -> date:
+        value = df["expiration"].iloc[0]
+        return value.date() if isinstance(value, pd.Timestamp) else value
+
+    @staticmethod
+    def _position_qty(positions: dict, ticker: str) -> float:
+        position = positions.get(ticker)
+        if position is None:
+            return 0.0
+        return float(getattr(position, "quantity", position))
 
     def get_delta_df(self) -> pd.DataFrame:
         if not self.delta_history:

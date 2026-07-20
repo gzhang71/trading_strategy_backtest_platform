@@ -1,9 +1,18 @@
 from datetime import datetime
+
 from sqlalchemy import (
-    Column, Integer, String, Float, DateTime, Date,
-    ForeignKey, UniqueConstraint, Index,
+    Column,
+    Date,
+    DateTime,
+    Float,
+    ForeignKey,
+    Index,
+    Integer,
+    String,
+    UniqueConstraint,
 )
 from sqlalchemy.orm import relationship
+
 from database.connection import Base
 
 
@@ -25,6 +34,7 @@ class StockPrice(Base):
 
     id = Column(Integer, primary_key=True, autoincrement=True)
     ticker_id = Column(Integer, ForeignKey("tickers.id"), nullable=False)
+    # Stored as UTC. MySQL uses naive UTC; application boundaries add tz info.
     timestamp = Column(DateTime, nullable=False)
     timespan = Column(String(10), nullable=False, default="hour")
     open = Column(Float)
@@ -88,3 +98,19 @@ class OptionPrice(Base):
         UniqueConstraint("contract_id", "timestamp", name="uq_option_price"),
         Index("ix_option_prices_contract_ts", "contract_id", "timestamp"),
     )
+
+
+class DataIngestion(Base):
+    __tablename__ = "data_ingestions"
+
+    id = Column(Integer, primary_key=True, autoincrement=True)
+    provider = Column(String(32), nullable=False)
+    symbol = Column(String(20), nullable=False, index=True)
+    data_type = Column(String(20), nullable=False)
+    from_date = Column(Date, nullable=False)
+    to_date = Column(Date, nullable=False)
+    timespan = Column(String(20))
+    adjusted = Column(String(8), default="true")
+    rows_received = Column(Integer, default=0)
+    rows_inserted = Column(Integer, default=0)
+    fetched_at = Column(DateTime, default=datetime.utcnow, nullable=False)

@@ -22,11 +22,11 @@ import webbrowser
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
-from database.connection import init_db
-from data.data_manager import DataManager
 from backtest.engine import BacktestEngine
-from strategies.bollinger_band import BollingerBandStrategy
+from data.data_manager import DataManager
+from database.connection import init_db
 from reporting.html_report import generate_report
+from strategies.bollinger_band import BollingerBandStrategy
 
 
 def main():
@@ -39,6 +39,8 @@ def main():
     parser.add_argument("--std", type=float, default=2.0, help="Band width std devs (default 2.0)")
     parser.add_argument("--capital", type=float, default=100_000)
     parser.add_argument("--commission", type=float, default=0.001)
+    parser.add_argument("--slippage-bps", type=float, default=0.0)
+    parser.add_argument("--spread-bps", type=float, default=0.0)
     parser.add_argument("--benchmark", default="SPY", help="Benchmark ticker (default: SPY, use 'none' to disable)")
     parser.add_argument("--no-fetch", action="store_true", help="Skip Polygon fetch, use DB only")
     parser.add_argument("--no-open", action="store_true", help="Don't open the report in browser")
@@ -96,6 +98,8 @@ def main():
         strategy=strategy,
         initial_capital=args.capital,
         commission_rate=args.commission,
+        slippage_bps=args.slippage_bps,
+        bid_ask_spread_bps=args.spread_bps,
     )
     result = engine.run(price_df)
 

@@ -1,13 +1,19 @@
 from __future__ import annotations
 
-from datetime import datetime, date, timedelta
+from datetime import UTC, date, datetime, timedelta
 
 import pandas as pd
 from sqlalchemy.orm import Session
 
 from data.polygon_client import PolygonClient
 from database.connection import get_session
-from database.models import Ticker, StockPrice, OptionContract, OptionPrice
+from database.models import (
+    DataIngestion,
+    OptionContract,
+    OptionPrice,
+    StockPrice,
+    Ticker,
+)
 
 
 class DataManager:
@@ -17,6 +23,28 @@ class DataManager:
     # ------------------------------------------------------------------
     # Internal helpers
     # ------------------------------------------------------------------
+
+    @staticmethod
+    def _utc_naive_from_ms(milliseconds: int) -> datetime:
+        return datetime.fromtimestamp(
+            milliseconds / 1000, tz=UTC
+        ).replace(tzinfo=None)
+
+    @staticmethod
+    def _date_bounds(from_date: str, to_date: str) -> tuple[datetime, datetime]:
+        start = datetime.fromisoformat(from_date)
+        end = datetime.fromisoformat(to_date) + timedelta(days=1)
+        return start, end
+
+    @staticmethod
+    def _as_utc_index(df: pd.DataFrame) -> pd.DataFrame:
+        if df.empty:
+            return df
+        index = pd.DatetimeIndex(df.index)
+        df.index = (
+            index.tz_localize("UTC") if index.tz is None else index.tz_convert("UTC")
+        )
+        return df
 
     def _get_or_create_ticker(self, session: Session, symbol: str) -> Ticker:
         ticker = session.query(Ticker).filter_by(symbol=symbol).first()
@@ -53,14 +81,21 @@ class DataManager:
         count = 0
         with get_session() as session:
             ticker = self._get_or_create_ticker(session, symbol)
-            for bar in bars:
-                ts = datetime.fromtimestamp(bar["t"] / 1000)
-                exists = (
-                    session.query(StockPrice)
-                    .filter_by(ticker_id=ticker.id, timestamp=ts, timespan=timespan)
-                    .first()
+            timestamps = [
+                self._utc_naive_from_ms(bar["t"]) for bar in bars
+            ]
+            existing = {
+                row[0]
+                for row in session.query(StockPrice.timestamp)
+                .filter(
+                    StockPrice.ticker_id == ticker.id,
+                    StockPrice.timespan == timespan,
+                    StockPrice.timestamp.in_(timestamps),
                 )
-                if not exists:
+                .all()
+            }
+            for bar, ts in zip(bars, timestamps, strict=True):
+                if ts not in existing:
                     session.add(
                         StockPrice(
                             ticker_id=ticker.id,
@@ -75,6 +110,19 @@ class DataManager:
                         )
                     )
                     count += 1
+            session.add(
+                DataIngestion(
+                    provider="polygon",
+                    symbol=symbol,
+                    data_type="stock",
+                    from_date=date.fromisoformat(from_date),
+                    to_date=date.fromisoformat(to_date),
+                    timespan=f"{multiplier} {timespan}",
+                    adjusted="true",
+                    rows_received=len(bars),
+                    rows_inserted=count,
+                )
+            )
         print(f"Inserted {count} new stock bars for {symbol}")
         return count
 
@@ -90,13 +138,14 @@ class DataManager:
             if not ticker:
                 return pd.DataFrame()
 
+            start, end = self._date_bounds(from_date, to_date)
             rows = (
                 session.query(StockPrice)
                 .filter(
                     StockPrice.ticker_id == ticker.id,
                     StockPrice.timespan == timespan,
-                    StockPrice.timestamp >= from_date,
-                    StockPrice.timestamp <= to_date,
+                    StockPrice.timestamp >= start,
+                    StockPrice.timestamp < end,
                 )
                 .order_by(StockPrice.timestamp)
                 .all()
@@ -105,7 +154,7 @@ class DataManager:
             if not rows:
                 return pd.DataFrame()
 
-            return pd.DataFrame(
+            result = pd.DataFrame(
                 [
                     {
                         "timestamp": r.timestamp,
@@ -119,6 +168,7 @@ class DataManager:
                     for r in rows
                 ]
             ).set_index("timestamp")
+            return self._as_utc_index(result)
 
     def get_or_fetch_stock_prices(
         self,
@@ -139,10 +189,10 @@ class DataManager:
         if not bars:
             return pd.DataFrame()
 
-        return pd.DataFrame(
+        result = pd.DataFrame(
             [
                 {
-                    "timestamp": datetime.fromtimestamp(b["t"] / 1000),
+                    "timestamp": self._utc_naive_from_ms(b["t"]),
                     "open": b.get("o"),
                     "high": b.get("h"),
                     "low": b.get("l"),
@@ -153,6 +203,7 @@ class DataManager:
                 for b in bars
             ]
         ).set_index("timestamp")
+        return self._as_utc_index(result)
 
     # ------------------------------------------------------------------
     # Option prices
@@ -214,15 +265,23 @@ class DataManager:
                     session.add(contract)
                     session.flush()
 
-                bars = self.client.get_option_aggregates(opt_ticker, from_date, to_date)
-                for bar in bars:
-                    ts = datetime.fromtimestamp(bar["t"] / 1000)
-                    exists = (
-                        session.query(OptionPrice)
-                        .filter_by(contract_id=contract.id, timestamp=ts)
-                        .first()
+                bars = self.client.get_option_aggregates(
+                    opt_ticker, from_date, to_date
+                )
+                timestamps = [
+                    self._utc_naive_from_ms(bar["t"]) for bar in bars
+                ]
+                existing = {
+                    row[0]
+                    for row in session.query(OptionPrice.timestamp)
+                    .filter(
+                        OptionPrice.contract_id == contract.id,
+                        OptionPrice.timestamp.in_(timestamps),
                     )
-                    if not exists:
+                    .all()
+                }
+                for bar, ts in zip(bars, timestamps, strict=True):
+                    if ts not in existing:
                         session.add(
                             OptionPrice(
                                 contract_id=contract.id,
@@ -235,6 +294,20 @@ class DataManager:
                             )
                         )
                         total += 1
+
+            session.add(
+                DataIngestion(
+                    provider="polygon",
+                    symbol=underlying,
+                    data_type="options",
+                    from_date=date.fromisoformat(from_date),
+                    to_date=date.fromisoformat(to_date),
+                    timespan="1 day",
+                    adjusted="false",
+                    rows_received=total,
+                    rows_inserted=total,
+                )
+            )
 
         print(f"Inserted {total} option price bars for {underlying}")
         return total
@@ -251,13 +324,14 @@ class DataManager:
             if not ticker:
                 return pd.DataFrame()
 
+            start, end = self._date_bounds(from_date, to_date)
             q = (
                 session.query(OptionPrice, OptionContract)
                 .join(OptionContract, OptionPrice.contract_id == OptionContract.id)
                 .filter(
                     OptionContract.ticker_id == ticker.id,
-                    OptionPrice.timestamp >= from_date,
-                    OptionPrice.timestamp <= to_date,
+                    OptionPrice.timestamp >= start,
+                    OptionPrice.timestamp < end,
                 )
             )
             if option_type:
@@ -267,7 +341,7 @@ class DataManager:
             if not rows:
                 return pd.DataFrame()
 
-            return pd.DataFrame(
+            result = pd.DataFrame(
                 [
                     {
                         "timestamp": p.timestamp,
@@ -288,7 +362,8 @@ class DataManager:
                     }
                     for p, c in rows
                 ]
-            )
+            ).set_index("timestamp")
+            return self._as_utc_index(result)
 
     def get_atm_options(
         self,
@@ -302,12 +377,30 @@ class DataManager:
         with expiry nearest to target_dte days from ref_date.
         Each DataFrame is indexed by timestamp with OHLCV + greeks.
         """
+        pairs = self.get_atm_option_pairs(
+            underlying=underlying,
+            ref_date=ref_date,
+            target_dte=target_dte,
+            strike_band=strike_band,
+            max_pairs=1,
+        )
+        return pairs[0] if pairs else (pd.DataFrame(), pd.DataFrame())
+
+    def get_atm_option_pairs(
+        self,
+        underlying: str,
+        ref_date: date,
+        target_dte: int = 30,
+        strike_band: float = 0.05,
+        max_pairs: int = 12,
+    ) -> list[tuple[pd.DataFrame, pd.DataFrame]]:
+        """Return paired call/put frames sharing strike and expiry."""
         target_expiry = ref_date + timedelta(days=target_dte)
 
         with get_session() as session:
             ticker = session.query(Ticker).filter_by(symbol=underlying).first()
             if not ticker:
-                return pd.DataFrame(), pd.DataFrame()
+                return []
 
             # Find the ref-date stock close to determine ATM strike
             ref_stock = (
@@ -320,7 +413,7 @@ class DataManager:
                 .first()
             )
             if not ref_stock:
-                return pd.DataFrame(), pd.DataFrame()
+                return []
             atm_price = ref_stock.close
 
             # Find all contracts within strike_band of ATM, closest expiry
@@ -334,22 +427,6 @@ class DataManager:
                 .all()
             )
 
-            def _pick_contract(option_type: str) -> OptionContract | None:
-                typed = [c for c in contracts if c.option_type == option_type]
-                if not typed:
-                    return None
-                # sort by (|expiry - target_expiry|, |strike - atm_price|)
-                return min(
-                    typed,
-                    key=lambda c: (
-                        abs((c.expiration_date - target_expiry).days),
-                        abs(c.strike_price - atm_price),
-                    ),
-                )
-
-            call_contract = _pick_contract("call")
-            put_contract = _pick_contract("put")
-
             def _prices_df(contract: OptionContract | None) -> pd.DataFrame:
                 if not contract:
                     return pd.DataFrame()
@@ -359,7 +436,7 @@ class DataManager:
                     .order_by(OptionPrice.timestamp)
                     .all()
                 )
-                return pd.DataFrame(
+                result = pd.DataFrame(
                     [
                         {
                             "timestamp": r.timestamp,
@@ -381,5 +458,30 @@ class DataManager:
                         for r in rows
                     ]
                 ).set_index("timestamp") if rows else pd.DataFrame()
+                return self._as_utc_index(result)
 
-            return _prices_df(call_contract), _prices_df(put_contract)
+            grouped: dict[tuple[date, float], dict[str, OptionContract]] = {}
+            for contract in contracts:
+                if contract.expiration_date < ref_date:
+                    continue
+                key = (contract.expiration_date, contract.strike_price)
+                grouped.setdefault(key, {})[contract.option_type] = contract
+            paired = [
+                (key, sides["call"], sides["put"])
+                for key, sides in grouped.items()
+                if "call" in sides and "put" in sides
+            ]
+            paired.sort(
+                key=lambda item: (
+                    abs((item[0][0] - target_expiry).days),
+                    abs(item[0][1] - atm_price),
+                    item[0][0],
+                )
+            )
+            result = []
+            for _, call_contract, put_contract in paired[:max_pairs]:
+                call_df = _prices_df(call_contract)
+                put_df = _prices_df(put_contract)
+                if not call_df.empty and not put_df.empty:
+                    result.append((call_df, put_df))
+            return result

@@ -11,7 +11,6 @@ from __future__ import annotations
 
 from datetime import datetime
 
-import numpy as np
 import pandas as pd
 
 from backtest.strategy import BaseStrategy, Signal
@@ -37,6 +36,7 @@ class BollingerBandStrategy(BaseStrategy):
 
         self._in_position: bool = False
         self._entry_price: float = 0.0
+        self._highest_price: float = 0.0
 
         # Expose bands per bar so the report can overlay them
         self.band_history: list[dict] = []
@@ -44,6 +44,7 @@ class BollingerBandStrategy(BaseStrategy):
     def on_start(self, data: pd.DataFrame, portfolio_value: float) -> None:
         self._in_position = False
         self._entry_price = 0.0
+        self._highest_price = 0.0
         self.band_history = []
 
     def on_bar(
@@ -86,23 +87,26 @@ class BollingerBandStrategy(BaseStrategy):
                     )
                     self._in_position = True
                     self._entry_price = close
+                    self._highest_price = close
         else:
+            self._highest_price = max(self._highest_price, close)
             sell = False
             reason = ""
 
             if close > upper:
                 sell = True
                 reason = "price_above_upper_band"
-            elif self.stop_loss_pct and close < self._entry_price * (
+            elif self.stop_loss_pct and close < self._highest_price * (
                 1 - self.stop_loss_pct
             ):
                 sell = True
                 reason = "stop_loss"
 
             if sell:
+                position = positions.get(self.ticker)
                 held_qty = (
-                    positions[self.ticker].quantity
-                    if self.ticker in positions
+                    getattr(position, "quantity", position)
+                    if position is not None
                     else 0
                 )
                 if held_qty > 0:
@@ -123,3 +127,15 @@ class BollingerBandStrategy(BaseStrategy):
         if not self.band_history:
             return pd.DataFrame()
         return pd.DataFrame(self.band_history).set_index("timestamp")
+
+    def reconcile_positions(self, positions: dict) -> None:
+        position = positions.get(self.ticker)
+        quantity = (
+            getattr(position, "quantity", position)
+            if position is not None
+            else 0
+        )
+        self._in_position = quantity > 0
+        if self._in_position:
+            self._entry_price = float(getattr(position, "avg_cost", 0.0))
+            self._highest_price = self._entry_price

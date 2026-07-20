@@ -29,8 +29,8 @@ from __future__ import annotations
 import logging
 import signal as _signal
 import threading
-from datetime import datetime, date
-from typing import Optional
+from datetime import date, timedelta
+from typing import Any
 
 import pandas as pd
 
@@ -68,6 +68,8 @@ class LiveRunner:
         liquidate_on_stop: bool = True,
         dry_run: bool = False,
         poll_interval_s: int = 60,
+        order_timeout_s: float = 15.0,
+        max_stale_bars: int = 2,
     ):
         self.strategy = strategy
         self.client = client
@@ -78,12 +80,18 @@ class LiveRunner:
         self.liquidate_on_stop = liquidate_on_stop
         self.dry_run = dry_run
         self.poll_interval_s = poll_interval_s
+        self.order_timeout_s = order_timeout_s
+        self.max_stale_bars = max_stale_bars
 
-        self._contract = None
+        self._contract: Any = None
         self._bar_history: list = []          # completed ib_insync BarData objects
-        self._last_processed_ts: Optional[pd.Timestamp] = None
+        self._last_processed_ts: pd.Timestamp | None = None
         self._running = False
-        self._poll_thread: Optional[threading.Thread] = None
+        self._poll_thread: threading.Thread | None = None
+        self._stop_lock = threading.Lock()
+        self._processed_signals: set[tuple] = set()
+        self._equity_failures = 0
+        self._session_date: date | None = None
 
     # ------------------------------------------------------------------
     # Main entry point
@@ -134,16 +142,20 @@ class LiveRunner:
 
         # 4. Initialise strategy with warm-up data
         self.strategy.on_start(warmup_df, start_equity)
+        self.strategy.reconcile_positions(self._live_positions())
+        self._session_date = date.today()
 
         # 5. Wire up the live bar event
         bar_list.updateEvent += self._on_bar_update
+
+        # Mark running before any worker/event can observe the state.
+        self._running = True
 
         # 6. Start background equity poll (catches intraday spikes between bars)
         if self.poll_interval_s > 0:
             self._start_poll_thread()
 
         # 7. Run the ib_insync event loop (blocks here)
-        self._running = True
         logger.info("Live loop started — waiting for bars …")
         self.client.ib.run()
 
@@ -160,6 +172,9 @@ class LiveRunner:
 
         completed_bar = bars[-2]
         ts = pd.Timestamp(completed_bar.date)
+        if self._bar_is_stale(ts):
+            logger.error("Ignoring stale completed bar: %s", ts)
+            return
 
         if ts == self._last_processed_ts:
             return   # guard against duplicate events
@@ -167,6 +182,14 @@ class LiveRunner:
 
         # ── Risk check before processing ───────────────────────────────
         current_equity = self._safe_get_equity()
+        session_date = ts.date()
+        if session_date != self._session_date:
+            self.risk_monitor.initialize(current_equity)
+            self._session_date = session_date
+            logger.info(
+                "New trading session: risk baseline reset to $%.2f",
+                current_equity,
+            )
         stop = self.risk_monitor.check(current_equity)
         logger.info(
             "[%s] %s", ts.strftime("%H:%M"), self.risk_monitor.status_line(current_equity)
@@ -208,6 +231,15 @@ class LiveRunner:
     # ------------------------------------------------------------------
 
     def _execute_signals(self, signals: list[Signal]) -> None:
+        if (
+            not self.dry_run
+            and hasattr(self.client, "is_market_open")
+            and not self.client.is_market_open(self._contract)
+        ):
+            logger.warning(
+                "Market is outside liquid hours; signal batch was not submitted"
+            )
+            return
         for sig in signals:
             if sig.action == "HOLD":
                 # Honour adjust_cash metadata (e.g. option premium tracking)
@@ -223,6 +255,17 @@ class LiveRunner:
 
             qty = int(sig.quantity)
             action = sig.action   # 'BUY' or 'SELL'
+            signal_key = (
+                pd.Timestamp(sig.timestamp),
+                sig.ticker,
+                action,
+                qty,
+                sig.order_type,
+                sig.limit_price,
+            )
+            if signal_key in self._processed_signals:
+                logger.warning("Duplicate signal suppressed: %s", signal_key)
+                continue
 
             log_prefix = "[DRY-RUN] " if self.dry_run else ""
             logger.info(
@@ -234,18 +277,34 @@ class LiveRunner:
             )
 
             if self.dry_run:
+                self._processed_signals.add(signal_key)
                 continue
 
             try:
                 contract = self._resolve_signal_contract(sig)
                 if sig.order_type == "MARKET":
-                    self.client.place_market_order(contract, action, qty)
+                    trade = self.client.place_market_order(
+                        contract, action, qty
+                    )
                 elif sig.order_type == "LIMIT" and sig.limit_price:
-                    self.client.place_limit_order(
+                    trade = self.client.place_limit_order(
                         contract, action, qty, sig.limit_price
                     )
                 else:
                     logger.warning("Unrecognised order_type '%s'; skipped", sig.order_type)
+                    continue
+                status = self.client.wait_for_order(
+                    trade, self.order_timeout_s
+                )
+                if status == "Filled":
+                    self._processed_signals.add(signal_key)
+                    logger.info("Order filled: %s", signal_key)
+                else:
+                    logger.error(
+                        "Order did not fill (status=%s): %s",
+                        status,
+                        signal_key,
+                    )
             except Exception as exc:
                 logger.error(
                     "Order placement failed (%s %d %s): %s",
@@ -284,33 +343,45 @@ class LiveRunner:
     # ------------------------------------------------------------------
 
     def _trigger_stop(self, stop: StopResult) -> None:
-        self._running = False
-        logger.warning(
-            "\n"
-            "╔══════════════════════════════════════════════╗\n"
-            "║              *** RISK STOP ***               ║\n"
-            "╠══════════════════════════════════════════════╣\n"
-            "║  %s\n"
-            "║  Daily P&L : $%.2f  (%.2f%%)\n"
-            "╚══════════════════════════════════════════════╝",
-            stop.reason,
-            stop.daily_pnl,
-            stop.daily_pnl_pct,
-        )
+        if not self._stop_lock.acquire(blocking=False):
+            return
+        try:
+            if not self._running:
+                return
+            self._running = False
+            logger.warning(
+                "\n"
+                "╔══════════════════════════════════════════════╗\n"
+                "║              *** RISK STOP ***               ║\n"
+                "╠══════════════════════════════════════════════╣\n"
+                "║  %s\n"
+                "║  Daily P&L : $%.2f  (%.2f%%)\n"
+                "╚══════════════════════════════════════════════╝",
+                stop.reason,
+                stop.daily_pnl,
+                stop.daily_pnl_pct,
+            )
 
-        if not self.dry_run:
-            logger.info("Cancelling all open orders …")
-            self.client.cancel_all_orders()
+            if not self.dry_run:
+                logger.info("Cancelling all open orders …")
+                self.client.cancel_all_orders()
 
-            if self.liquidate_on_stop:
-                logger.info("Flattening all positions …")
-                self.client.flatten_all_positions()
+                if self.liquidate_on_stop:
+                    logger.info("Flattening all positions …")
+                    flattened = self.client.flatten_all_positions()
+                    if not flattened:
+                        logger.critical(
+                            "Risk stop could not confirm a flat account; "
+                            "manual action required"
+                        )
 
-        final_equity = self._safe_get_equity()
-        self.strategy.on_end(final_equity, self._live_positions())
+            final_equity = self._safe_get_equity()
+            self.strategy.on_end(final_equity, self._live_positions())
 
-        logger.info("Disconnecting from IBKR …")
-        self.client.ib.disconnect()
+            logger.info("Disconnecting from IBKR …")
+            self.client.ib.disconnect()
+        finally:
+            self._stop_lock.release()
 
     # ------------------------------------------------------------------
     # Background equity polling (catches spikes between bar completions)
@@ -339,18 +410,43 @@ class LiveRunner:
 
     def _safe_get_equity(self) -> float:
         try:
-            return self.client.get_net_liquidation()
+            equity = self.client.get_net_liquidation()
+            self._equity_failures = 0
+            return equity
         except Exception as exc:
+            self._equity_failures += 1
             logger.error("Failed to fetch equity: %s", exc)
-            # Return start equity to avoid false risk triggers on transient errors
+            if self._equity_failures >= 3:
+                logger.critical(
+                    "Three consecutive equity failures; stopping order generation"
+                )
+                self._running = False
             return self.risk_monitor.start_equity or 0.0
 
-    def _live_positions(self) -> dict[str, object]:
-        """Return current IBKR positions as {symbol: quantity}."""
+    def _live_positions(self) -> dict[str, Any]:
+        """Return current IBKR positions using the strategy position protocol."""
         try:
             return self.client.get_positions()
         except Exception:
             return {}
+
+    def _bar_is_stale(self, timestamp: pd.Timestamp) -> bool:
+        now = pd.Timestamp.now(tz=timestamp.tz)
+        age = now - timestamp
+        size = self.bar_size.lower()
+        if "day" in size:
+            allowed = timedelta(days=max(self.max_stale_bars, 1) + 1)
+        elif "hour" in size:
+            allowed = timedelta(hours=max(self.max_stale_bars, 1) + 1)
+        elif "min" in size:
+            try:
+                minutes = int(size.split()[0])
+            except (ValueError, IndexError):
+                minutes = 1
+            allowed = timedelta(minutes=minutes * (self.max_stale_bars + 1))
+        else:
+            return False
+        return age > allowed
 
     def _handle_sigint(self, sig, frame) -> None:
         logger.info("Ctrl-C received — stopping gracefully …")

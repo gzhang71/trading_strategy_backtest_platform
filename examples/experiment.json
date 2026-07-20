@@ -1,0 +1,19 @@
+{
+  "name": "aapl_bollinger_baseline",
+  "strategy": "bollinger_band",
+  "ticker": "AAPL",
+  "from_date": "2023-01-01",
+  "to_date": "2024-01-01",
+  "timespan": "hour",
+  "initial_capital": 100000,
+  "commission_rate": 0.001,
+  "slippage_bps": 2,
+  "bid_ask_spread_bps": 4,
+  "execution_timing": "next_open",
+  "strategy_params": {
+    "window": 20,
+    "num_std": 2.0,
+    "position_size_pct": 0.95
+  },
+  "tags": ["baseline", "mean-reversion"]
+}

@@ -28,11 +28,11 @@ import plotly.graph_objects as go
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
-from database.connection import init_db
-from data.data_manager import DataManager
 from backtest.engine import BacktestEngine
-from strategies.gamma_scalping import GammaScalpingStrategy
+from data.data_manager import DataManager
+from database.connection import init_db
 from reporting.html_report import generate_report
+from strategies.gamma_scalping import GammaScalpingStrategy
 
 
 def main():
@@ -45,8 +45,11 @@ def main():
     parser.add_argument("--hedge-threshold", type=float, default=0.05,
                         help="Rehedge when |net delta| > this (default 0.05)")
     parser.add_argument("--contracts", type=int, default=1)
+    parser.add_argument("--roll-dte", type=int, default=3)
     parser.add_argument("--capital", type=float, default=100_000)
     parser.add_argument("--commission", type=float, default=0.001)
+    parser.add_argument("--slippage-bps", type=float, default=0.0)
+    parser.add_argument("--spread-bps", type=float, default=0.0)
     parser.add_argument("--benchmark", default="SPY", help="Benchmark ticker (default: SPY, use 'none' to disable)")
     parser.add_argument("--no-fetch", action="store_true", help="Skip Polygon fetch, use DB only")
     parser.add_argument("--no-open", action="store_true", help="Don't open the report in browser")
@@ -101,10 +104,15 @@ def main():
     print(f"\n[5/6] Resolving ATM straddle (target DTE={args.target_dte}) …")
     from datetime import datetime as _dt
     ref_date = _dt.strptime(args.from_date, "%Y-%m-%d").date()
-    call_df, put_df = dm.get_atm_options(
+    option_pairs = dm.get_atm_option_pairs(
         underlying=args.ticker,
         ref_date=ref_date,
         target_dte=args.target_dte,
+    )
+    call_df, put_df = (
+        option_pairs[0]
+        if option_pairs
+        else (pd.DataFrame(), pd.DataFrame())
     )
 
     if call_df.empty or put_df.empty:
@@ -124,20 +132,20 @@ def main():
             "target_dte": args.target_dte,
             "hedge_threshold": args.hedge_threshold,
             "contracts": args.contracts,
+            "roll_dte": args.roll_dte,
             "call_df": call_df,
             "put_df": put_df,
+            "option_pairs": option_pairs,
         }
     )
     engine = BacktestEngine(
         strategy=strategy,
         initial_capital=args.capital,
         commission_rate=args.commission,
+        slippage_bps=args.slippage_bps,
+        bid_ask_spread_bps=args.spread_bps,
     )
     result = engine.run(price_df)
-
-    # Attach engine reference so strategy can call portfolio.adjust_cash for premium
-    # (The HOLD signal with adjust_cash metadata is handled below)
-    _apply_cash_adjustments(engine, result)
 
     m = result["metrics"]
     print(f"\n  Total return : {m['total_return_pct']:>8.2f}%")
@@ -197,20 +205,6 @@ def main():
         webbrowser.open(f"file://{report_path}")
 
 
-def _apply_cash_adjustments(engine, result):
-    """
-    Process HOLD signals that carry an 'adjust_cash' metadata key.
-    These are emitted by GammaScalpingStrategy on the first bar to deduct
-    the option premium from portfolio cash.
-    """
-    for sig_dict in result["signals"]:
-        pass  # signals_log only stores executed trades; HOLD signals are not logged
-
-    # Re-apply: the portfolio already ran; we need to patch the equity curve
-    # The premium was tracked via get_supplemental_equity, so total equity is correct.
-    # Nothing more to do here.
-
-
 def _append_gamma_charts(html_path: str, delta_df: pd.DataFrame, opt_pnl_df: pd.DataFrame, strategy):
     """Inject additional gamma-specific Plotly charts before </body>."""
     extra_html = ""
@@ -259,7 +253,7 @@ def _append_gamma_charts(html_path: str, delta_df: pd.DataFrame, opt_pnl_df: pd.
     if not extra_html:
         return
 
-    with open(html_path, "r", encoding="utf-8") as f:
+    with open(html_path, encoding="utf-8") as f:
         content = f.read()
 
     content = content.replace("</body>", extra_html + "\n</body>")

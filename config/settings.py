@@ -1,4 +1,6 @@
 import os
+from urllib.parse import quote_plus
+
 from dotenv import load_dotenv
 
 load_dotenv()
@@ -14,6 +16,10 @@ POLYGON_API_KEY = os.getenv("POLYGON_API_KEY", "")
 INITIAL_CAPITAL = float(os.getenv("INITIAL_CAPITAL", "100000"))
 COMMISSION_RATE = float(os.getenv("COMMISSION_RATE", "0.001"))
 
-DATABASE_URL = (
-    f"mysql+pymysql://{DB_USER}:{DB_PASSWORD}@{DB_HOST}:{DB_PORT}/{DB_NAME}"
+DATABASE_URL = os.getenv(
+    "DATABASE_URL",
+    (
+        f"mysql+pymysql://{quote_plus(DB_USER)}:{quote_plus(DB_PASSWORD)}"
+        f"@{DB_HOST}:{DB_PORT}/{DB_NAME}"
+    ),
 )
