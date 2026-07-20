@@ -15,11 +15,100 @@ limit orders, and rejected-order records.
 - Bollinger mean-reversion and rolling gamma-scalping strategies
 - Percentage or per-unit commissions, spread, and slippage
 - 30+ return, risk, trade, cost, and benchmark metrics
-- Interactive standalone Plotly reports
+- Interactive Plotly HTML reports
 - Parameter sweeps, walk-forward evaluation, and Monte Carlo robustness
 - Synchronized multi-symbol backtesting
 - SQLite-backed experiment registry and Streamlit comparison dashboard
 - IBKR paper/live runner with daily loss stops and broker reconciliation
+
+## Workflow architecture
+
+The platform has one shared strategy contract and two execution paths:
+historical research and broker-connected trading. Market data is normalized
+before either path consumes it, while portfolio accounting and broker state
+remain deliberately separate.
+
+```mermaid
+flowchart LR
+    subgraph Controls["Controls and interfaces"]
+        Config["JSON config / CLI"]
+        Dashboard["Streamlit dashboard"]
+    end
+
+    subgraph Data["UTC market-data layer"]
+        Polygon["Polygon.io"]
+        PolygonClient["PolygonClient"]
+        DataManager["DataManager"]
+        Quality["OHLCV validation"]
+        Database[("MySQL / SQLite<br/>prices + provenance")]
+
+        Polygon -->|REST| PolygonClient
+        PolygonClient --> DataManager
+        DataManager -.->|optional check| Quality
+        DataManager <-->|persist / load<br/>+ provenance| Database
+    end
+
+    subgraph Shared["Shared strategy contract"]
+        Strategy["BaseStrategy<br/>on_start · on_bar · on_end"]
+        Positions["Broker-neutral<br/>PositionView"]
+        Strategy --- Positions
+    end
+
+    subgraph Research["Research and backtesting"]
+        Engine["BacktestEngine<br/>next-bar fills"]
+        Portfolio["Portfolio + cost models"]
+        Metrics["MetricsCalculator"]
+        Robustness["Sweeps · walk-forward<br/>Monte Carlo · multi-asset"]
+        Reports["Standalone HTML report"]
+        Store[("ExperimentStore")]
+
+        Engine --> Portfolio
+        Portfolio --> Metrics
+        Metrics --> Reports
+        Metrics --> Robustness
+        Robustness --> Engine
+        Robustness --> Store
+    end
+
+    subgraph Live["Paper and live execution"]
+        Runner["LiveRunner"]
+        Risk["RiskMonitor"]
+        Broker["IBKRClient"]
+        Gateway["TWS / IB Gateway"]
+
+        Runner <-->|equity checks / stop| Risk
+        Runner -->|orders| Broker
+        Broker <-->|fills + account state| Gateway
+    end
+
+    Config --> Strategy
+    Config --> Robustness
+    DataManager -->|validated bars| Engine
+    Strategy <-->|signals + positions| Engine
+    Strategy --> Runner
+    Positions --> Runner
+    Dashboard <-->|launch / compare| Store
+```
+
+The critical workflows are:
+
+1. **Ingestion:** Polygon → client → manager → UTC database and provenance
+   record. `validate_ohlcv()` is an explicit check that callers can add before
+   research runs.
+2. **Research:** Configured strategy + stored bars → next-bar simulation →
+   portfolio accounting → metrics → report and experiment registry.
+3. **Robustness:** Parameter sweeps and walk-forward selection repeatedly call
+   the same engine; Monte Carlo consumes its equity curve.
+4. **Live:** The same strategy contract receives completed IBKR bars, reconciles
+   broker positions, emits orders, and is continuously gated by risk and market
+   session checks.
+
+An editable version is available at
+[docs/diagrams/workflow-architecture.excalidraw](docs/diagrams/workflow-architecture.excalidraw).
+
+The same strategy interface feeds both branches, but execution differs:
+historical signals are queued for the next bar's open by default, while live
+signals are submitted after a completed IBKR bar event.
 
 ## Installation
 
@@ -154,8 +243,9 @@ rolling tests.
 - `walk_forward_optimize()` for repeated train/test selection;
 - `monte_carlo_equity()` for seeded bootstrap confidence ranges.
 
-Every configured run can be stored in `experiments.db` using
-`ExperimentStore`. The dashboard reads the same registry.
+Configured runs can be stored in `experiments.db` using `ExperimentStore`. The
+dashboard runs uploaded-CSV Bollinger experiments, shows Monte Carlo output,
+and reads recent runs from the same registry.
 
 Cross-sectional strategies can implement `BaseMultiAssetStrategy.on_bars()` and
 run through `MultiAssetBacktestEngine`.
@@ -196,7 +286,8 @@ database requires it. DataFrames returned by `DataManager` use a UTC-aware
 
 `data.validation.validate_ohlcv()` reports duplicates, missing values, invalid
 OHLC ranges, unexpected gaps, and large-return corporate-action candidates.
-Each fetch creates a `data_ingestions` provenance row.
+It is an explicit utility rather than an automatic ingestion hook. Successful
+non-empty fetches create `data_ingestions` provenance rows.
 
 ## Project layout
 
@@ -206,7 +297,7 @@ strategies/     Bollinger Band and gamma scalping
 data/           Polygon client, persistence, validation
 database/       SQLAlchemy models and connection
 metrics/        performance and benchmark metrics
-reporting/      standalone HTML report generation
+reporting/      Plotly HTML report generation
 experiments/    configs, registry, sweeps, walk-forward, Monte Carlo
 dashboard/      Streamlit experiment UI
 live/           IBKR client, live runner, risk monitor
